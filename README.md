@@ -18,7 +18,7 @@ It also has **Hide macOS Battery Icon…**, **Open at Login** and **Quit**.
 
 ## Install
 
-1. **[Download Battery-Time.dmg](https://github.com/KarlSchlage/macOS-Remaing-Battery-Time/raw/main/dist/Battery-Time.dmg)**
+1. **[Download Battery-Time.dmg](https://github.com/KarlSchlage/macOS-Remaing-Battery-Time/releases/latest/download/Battery-Time.dmg)** (or see [all releases](https://github.com/KarlSchlage/macOS-Remaing-Battery-Time/releases))
 2. Open it and drag **Battery Time** onto **Applications**.
 3. Open Battery Time from Applications. The first time, macOS may say it can't verify the app (it isn't from the App Store): go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
 4. A welcome window offers to hide the macOS battery icon so Battery Time is the only one. It starts automatically at login (you can turn that off in its menu).
