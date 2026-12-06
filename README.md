@@ -10,7 +10,7 @@ A menu bar app that replaces the macOS battery icon: a battery with the percenta
 Click it to get the same menu as the macOS battery icon:
 
 - Status, power source and battery condition (capacity and cycle count)
-- **Energy Mode → Low Power** toggle (macOS asks for your password)
+- **Energy Mode → Low Power** toggle (asks for your password once, then never again)
 - Apps using significant energy (click one to bring it to the front)
 - Battery Settings…
 
@@ -18,26 +18,23 @@ It also has **Hide macOS Battery Icon…**, **Open at Login** and **Quit**.
 
 ## Install
 
-1. If you've never used developer tools on this Mac, install them first (a free Apple download that takes a few minutes):
-   ```bash
-   xcode-select --install
-   ```
-2. Open Terminal in this folder and run:
-   ```bash
-   ./build.sh
-   ```
-   This builds the app, puts it in `~/Applications/Battery Time.app` and starts it.
-3. Click the battery → **Hide macOS Battery Icon…** and turn off Battery's "Show in Menu Bar", so this is the only battery icon.
-4. Hold ⌘ and drag the icon to where you want it. It remembers the spot.
-5. Click it and turn on **Open at Login**.
+1. **[Download Battery-Time.dmg](https://github.com/KarlSchlage/macOS-Remaing-Battery-Time/raw/main/dist/Battery-Time.dmg)**
+2. Open it and drag **Battery Time** onto **Applications**.
+3. Open Battery Time from Applications. The first time, macOS may say it can't verify the app (it isn't from the App Store): go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
+4. A welcome window offers to hide the macOS battery icon so Battery Time is the only one. It starts automatically at login (you can turn that off in its menu).
 
-## Make a DMG
+The first time you switch Low Power from the menu, it asks for your password and offers **Don't Ask Again**. Pick that, and it never asks again. It only gets permission to turn Low Power on and off. To undo it later: `sudo rm /etc/sudoers.d/battery-time`
+
+Tip: hold ⌘ and drag the icon to move it.
+
+### Build it yourself
+
+Needs Apple's developer tools (`xcode-select --install`). Then:
 
 ```bash
-./make-dmg.sh
+./build.sh      # build, install to ~/Applications and start
+./make-dmg.sh   # build dist/Battery-Time.dmg
 ```
-
-This creates `build/Battery Time.dmg`. The app isn't signed with an Apple Developer ID, so on another Mac macOS will block it the first time it's opened. To allow it, go to **System Settings → Privacy & Security** and click **Open Anyway**.
 
 ## How the estimate works
 

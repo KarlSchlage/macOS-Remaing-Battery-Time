@@ -208,6 +208,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timers.append(Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.energy.sample() })
         energy.sample()
         refresh()
+
+        if !UserDefaults.standard.bool(forKey: "welcomed") {
+            UserDefaults.standard.set(true, forKey: "welcomed")
+            try? SMAppService.mainApp.register()   // start at login by default; can be turned off in the menu
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.welcome() }
+        }
+    }
+
+    func welcome() {
+        let a = NSAlert()
+        a.messageText = "Battery Time is in your menu bar"
+        a.informativeText = "It shows your battery level and the time left, and starts automatically when you log in.\n\nTo make it your only battery icon, turn off the macOS one: find Battery in the settings that open and switch off “Show in Menu Bar”.\n\nTip: hold ⌘ and drag the icon to move it."
+        a.addButton(withTitle: "Hide macOS Battery Icon")
+        a.addButton(withTitle: "Later")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn { openControlCenterSettings() }
+    }
+
+    func openControlCenterSettings() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension")!)
     }
 
     func refresh() {
@@ -306,13 +326,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: .init())
     }
 
-    /// Changing the energy mode needs admin rights, so macOS asks for your password (or Touch ID).
+    static let sudoersFile = "/etc/sudoers.d/battery-time"
+
+    /// Changing the energy mode needs admin rights. Once the password-free rule is installed, sudo lets
+    /// exactly this command through; otherwise we offer to install it (one password prompt).
     @objc func toggleLowPower() {
         let value = isLowPowerOn ? 0 : 1
-        let script = "do shell script \"/usr/bin/pmset -a lowpowermode \(value)\" with administrator privileges"
-        var err: NSDictionary?
-        NSAppleScript(source: script)?.executeAndReturnError(&err)
+        if !runPasswordFree(value) {
+            var shell = "/usr/bin/pmset -a lowpowermode \(value)"
+            if askToSkipPasswordInFuture(), let rule = Self.installRuleCommand() {
+                shell = rule + "; " + shell
+            }
+            runAsAdmin(shell)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.refresh() }
+    }
+
+    private func askToSkipPasswordInFuture() -> Bool {
+        let a = NSAlert()
+        a.messageText = "Switch Low Power without a password?"
+        a.informativeText = "Changing the energy mode needs your Mac password. Battery Time can ask for it just this once and remember permission for this one setting, so you won't be asked again.\n\nIt only allows turning Low Power on and off, nothing else."
+        a.addButton(withTitle: "Don't Ask Again")
+        a.addButton(withTitle: "Just This Time")
+        NSApp.activate(ignoringOtherApps: true)
+        return a.runModal() == .alertFirstButtonReturn
+    }
+
+    /// Shell command that installs a sudo rule allowing only `pmset -a lowpowermode 0|1` for this user.
+    static func installRuleCommand() -> String? {
+        let user = NSUserName()
+        guard user.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else { return nil }
+        let rule = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a lowpowermode 0, /usr/bin/pmset -a lowpowermode 1"
+        // validate with visudo before installing, so a bad rule can never break sudo
+        return "T=$(/usr/bin/mktemp) && printf '%s\\n' '\(rule)' > \"$T\" && /usr/sbin/visudo -cqf \"$T\" && "
+             + "/usr/bin/install -m 0440 -o root -g wheel \"$T\" \(sudoersFile); /bin/rm -f \"$T\""
+    }
+
+    private func runAsAdmin(_ shell: String) {
+        let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        var err: NSDictionary?
+        NSAppleScript(source: "do shell script \"\(escaped)\" with administrator privileges")?.executeAndReturnError(&err)
+    }
+
+    private func runPasswordFree(_ value: Int) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        p.arguments = ["-n", "/usr/bin/pmset", "-a", "lowpowermode", "\(value)"]   // -n: never prompt
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
     }
 
     @objc func openBatterySettings() {
@@ -325,9 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.informativeText = "In the window that opens, find Battery and turn off “Show in Menu Bar”. Battery Time then becomes your only battery icon."
         a.addButton(withTitle: "Open Settings"); a.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
-        if a.runModal() == .alertFirstButtonReturn {
-            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension")!)
-        }
+        if a.runModal() == .alertFirstButtonReturn { openControlCenterSettings() }
     }
 
     @objc func toggleLogin() {
