@@ -16,14 +16,16 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleIdentifier</key><string>local.batterytime</string>
   <key>CFBundleExecutable</key><string>BatteryTime</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>2.0</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
 </dict></plist>
 EOF
 
 codesign --force --sign - "$APP"
+
+[[ "$1" == "--no-install" ]] && exit 0
 
 mkdir -p ~/Applications
 pkill -x BatteryTime 2>/dev/null || true
