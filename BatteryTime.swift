@@ -50,6 +50,58 @@ func batteryCondition() -> (cycles: Int, maxCapacity: Int)? {
     return (cycles, min(100, Int((Double(raw) / Double(design) * 100).rounded())))
 }
 
+/// The charge limit set in Battery settings (e.g. 80), read from powerd's charging policy.
+/// Undocumented by Apple, so any surprise just means "no limit shown".
+func chargeLimit() -> Int? {
+    guard let prefs = NSDictionary(contentsOfFile: "/Library/Preferences/com.apple.powerd.charging.plist"),
+          let data = prefs["policies"] as? Data,
+          let archive = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+          let objects = archive["$objects"] as? [Any] else { return nil }
+    return objects.compactMap { o -> Int? in
+        guard let policy = o as? [String: Any], let limit = policy["soclimit"] as? Int,
+              (policy["terminated"] as? Bool) != true, limit > 0, limit < 100 else { return nil }
+        return limit
+    }.min()
+}
+
+/// Apple's private PowerUI client, used for "Charge to Full Now" (the same call the macOS battery
+/// menu makes). Loaded at runtime so a future macOS without it just hides the menu item.
+enum SmartCharge {
+    private static let client: AnyObject? = {
+        guard dlopen("/System/Library/PrivateFrameworks/PowerUI.framework/PowerUI", RTLD_NOW) != nil,
+              let cls = NSClassFromString("PowerUISmartChargeClient") as? NSObject.Type else { return nil }
+        let sel = NSSelectorFromString("initWithClientName:")
+        guard cls.instancesRespond(to: sel), let raw = cls.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue(),
+              let imp = class_getMethodImplementation(cls, sel) else { return nil }
+        typealias Init = @convention(c) (AnyObject, Selector, NSString) -> AnyObject?
+        return unsafeBitCast(imp, to: Init.self)(raw, sel, "BatteryTime")
+    }()
+
+    // temporarilyDisableMCL: lifts the manual charge limit (Battery Settings → Charge Limit) for this
+    // charge, which is what the macOS menu's "Charge to Full Now" does.
+    private static let selector = NSSelectorFromString("temporarilyDisableMCL:")
+
+    static var isAvailable: Bool { client?.responds(to: selector) == true }
+
+    /// Lifts the charge limit until the charger is unplugged. Returns an error message on failure.
+    static func chargeToFullNow() -> String? {
+        let sel = selector
+        guard let client, client.responds(to: sel), let imp = class_getMethodImplementation(type(of: client), sel)
+        else { return "This version of macOS doesn't offer it." }
+        typealias Call = @convention(c) (AnyObject, Selector, UnsafeMutablePointer<NSError?>) -> ObjCBool
+        var err: NSError?
+        let ok = unsafeBitCast(imp, to: Call.self)(client, sel, &err)
+        return ok.boolValue ? nil : (err?.localizedDescription ?? "macOS refused the request.")
+    }
+}
+
+/// Minutes until charging stops: macOS estimates time to 100 %, so scale it down to the limit.
+func minutesToChargeTarget(_ b: BatteryInfo, limit: Int?) -> Int? {
+    guard let m = b.minutesToFull else { return nil }
+    guard let limit, b.percent < limit, b.percent < 100 else { return m }
+    return max(1, Int((Double(m) * Double(limit - b.percent) / Double(100 - b.percent)).rounded()))
+}
+
 var isLowPowerOn: Bool { ProcessInfo.processInfo.isLowPowerModeEnabled }
 
 /// 114 -> "1:54", 34 -> "34"
@@ -128,33 +180,107 @@ final class EnergySampler {
 // MARK: - Menu bar icon
 
 /// Battery drawn like the macOS one, with the percentage inside.
-func batteryImage(_ b: BatteryInfo, lowPower: Bool) -> NSImage {
-    let bodyW: CGFloat = 25, bodyH: CGFloat = 12.5, nubW: CGFloat = 1.5, gap: CGFloat = 1
-    let size = NSSize(width: bodyW + gap + nubW, height: bodyH)
-    let fillColor: NSColor? = b.isCharging || (b.onAC && b.isCharged) ? .systemGreen
-        : lowPower ? .systemYellow
+/// The remaining-time text is drawn into the same image (not as the button's title), so that, like
+/// the battery, it is laid out per display: a menu bar on an inactive Retina screen is drawn at 2x
+/// even when the status item's own window is on a 1x screen.
+let timeFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+let timeGap: CGFloat = 6.4   // from the nub to the text origin, measured against the old title layout
+
+func batteryImage(_ b: BatteryInfo, lowPower: Bool, time: String = "") -> NSImage {
+    // whole points, measured from the macOS icon, so edges stay sharp on 1× displays
+    let bodyW: CGFloat = 23, bodyH: CGFloat = 12, nubW: CGFloat = 1.5, gap: CGFloat = 1
+    // 2 pt of empty space above the battery: when the menu bar centres the image, the battery
+    // lands 1 pt lower, level with the macOS icon
+    // width rounded up to whole points: a half-point width makes the menu bar place the image
+    // on a half pixel, which blurs every edge on 1x screens
+    let timeWidth = time.isEmpty ? 0 : (time as NSString).size(withAttributes: [.font: timeFont]).width
+    let batteryW = (bodyW + gap + nubW).rounded(.up)
+    let size = NSSize(width: time.isEmpty ? batteryW : (bodyW + gap + nubW + timeGap + timeWidth).rounded(.up), height: bodyH + 2)
+    // Like the macOS icon: yellow in Low Power (even while charging), red when low,
+    // otherwise the plain menu bar colour. Charging adds a bolt instead of a colour.
+    let fillColor: NSColor? = lowPower ? .systemYellow
         : (!b.onAC && b.percent <= 10) ? .systemRed
         : nil   // nil = plain template image that follows the menu bar colour
     let template = fillColor == nil
 
     let img = NSImage(size: size, flipped: false) { _ in
+        // The menu bar centres the image, but rounds differently per display: measured against the
+        // macOS icon, the battery must sit 1 pt lower on 1x screens and dead centre on Retina.
+        // This handler runs separately for each scale, so ask the context which one this is.
+        let scale = NSGraphicsContext.current.map { abs($0.cgContext.userSpaceToDeviceSpaceTransform.a) } ?? 2
+        if scale >= 1.5 {   // Retina: lift the battery 1 pt, into the middle of the image
+            let t = NSAffineTransform(); t.translateX(by: 0, yBy: 1); t.concat()
+        }
         let body = NSRect(x: 0, y: 0, width: bodyW, height: bodyH)
-        let bodyPath = NSBezierPath(roundedRect: body, xRadius: 3.5, yRadius: 3.5)
+        let bodyPath = NSBezierPath(roundedRect: body, xRadius: 4, yRadius: 4)
         let level = CGFloat(max(0, min(100, b.percent))) / 100
         let fillRect = NSRect(x: 0, y: 0, width: bodyW * level, height: bodyH)
         let text = "\(b.percent)" as NSString
-        let font = NSFont.systemFont(ofSize: b.percent == 100 ? 8.5 : 9.5, weight: .bold)
+        // macOS uses semibold digits; on 1x screens they render heavier, so medium matches there
+        let three = b.percent >= 100   // "100" gets its own measured layout: smaller digits and bolt
+        let font = NSFont.systemFont(ofSize: three ? (scale >= 1.5 ? 9 : 9) : (scale >= 1.5 ? 10.5 : 11),
+                                    weight: scale >= 1.5 ? .semibold : .medium)
 
+        let bolt = b.isCharging
+        let retina = scale >= 1.5
+        let boltW: CGFloat = retina ? 5.6 : 5, textAreaW = bolt ? bodyW - boltW - 1 : bodyW
+
+        /// Percentage, plus a charging bolt to its right.
         func drawText(_ color: NSColor) {
-            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+            // Retina digits measured from the macOS icon: 10.5 pt, set 0.9 pt tighter, centred at 8.5 pt
+            // (when charging) and ¼ pt below the battery's centre
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .kern: retina ? (three ? 0 : -0.9) : -0.5]
             let ts = text.size(withAttributes: attrs)
-            text.draw(at: NSPoint(x: (bodyW - ts.width) / 2, y: (bodyH - ts.height) / 2 + 0.5), withAttributes: attrs)
+            // centre the digits' cap height, not the whole line box
+            let x = retina && bolt ? (three ? 9.5 : 8.5) - ts.width / 2 : (textAreaW - ts.width) / 2 + (bolt ? (three ? 0 : 2) : 0)   // 1x offset measured in the menu bar
+            text.draw(at: NSPoint(x: x, y: (bodyH - font.capHeight) / 2 + font.descender + (retina ? -0.25 : 0)), withAttributes: attrs)
+            guard bolt else { return }
+            if retina, let sym = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 20, weight: .heavy)) {
+                // Retina: Apple's bolt symbol, stretched to the macOS battery's bolt (5.2 x 8.6 pt, right
+                // edge 2.4 pt in; measured in pixels). The symbol box has fixed margins around the glyph.
+                let gw: CGFloat = three ? 4.2 : 5.2, gh: CGFloat = three ? 6.8 : 8.6
+                let boxW = gw / (1 - 0.124 - 0.133), boxH = gh / (1 - 0.17)
+                let r = NSRect(x: bodyW - (three ? 1.1 : 2.4) - gw - 0.124 * boxW, y: (bodyH - boxH) / 2 + (three ? 0.1 : 0), width: boxW, height: boxH)
+                // render the tinted bolt into its own bitmap right now; a lazily drawn image would
+                // inherit the cut-out operation below and come out faint in the menu bar
+                let px = 8
+                let bmp = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(r.width * CGFloat(px)), pixelsHigh: Int(r.height * CGFloat(px)),
+                                           bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                           colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+                bmp.size = r.size
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bmp)
+                sym.draw(in: NSRect(origin: .zero, size: r.size))
+                color.set(); NSRect(origin: .zero, size: r.size).fill(using: .sourceIn)
+                NSGraphicsContext.restoreGraphicsState()
+                let tinted = NSImage(size: r.size); tinted.addRepresentation(bmp)
+                // draw with the context's current operation, so in the template version it is cut out
+                tinted.draw(in: r, from: .zero, operation: NSGraphicsContext.current?.compositingOperation ?? .sourceOver, fraction: 1)
+                return
+            }
+            // 1x: a symbol this small blurs away; this simple bolt matches the macOS pixels there
+            // at 100 % macOS draws it 1 pt further right and 1 pt shorter (measured)
+            let r = three ? NSRect(x: bodyW - boltW - 0.5, y: 2, width: boltW, height: bodyH - 5)
+                          : NSRect(x: bodyW - boltW - 1.5, y: 2, width: boltW, height: bodyH - 4)
+            let pts: [(CGFloat, CGFloat)] = [(0.65, 1), (0, 0.42), (0.45, 0.42), (0.35, 0), (1, 0.58), (0.55, 0.58)]
+            let path = NSBezierPath()
+            for (i, p) in pts.enumerated() {
+                let pt = NSPoint(x: r.minX + p.0 * r.width, y: r.minY + p.1 * r.height)
+                i == 0 ? path.move(to: pt) : path.line(to: pt)
+            }
+            path.close()
+            color.setFill(); path.fill()
         }
 
         // nub
-        (template ? NSColor.black : NSColor.labelColor).withAlphaComponent(0.4).setFill()
-        NSBezierPath(roundedRect: NSRect(x: bodyW + gap, y: bodyH / 2 - 2.5, width: nubW, height: 5),
-                     xRadius: 0.75, yRadius: 0.75).fill()
+        (template ? NSColor.black : NSColor.labelColor).withAlphaComponent(0.6).setFill()
+        // nub with a rounded outer end, like the macOS one
+        NSGraphicsContext.saveGraphicsState()
+        NSRect(x: bodyW + gap, y: 0, width: nubW, height: bodyH).clip()
+        NSBezierPath(roundedRect: NSRect(x: bodyW + gap - nubW, y: bodyH / 2 - 2, width: nubW * 2, height: 4),
+                     xRadius: nubW, yRadius: nubW).fill()
+        NSGraphicsContext.restoreGraphicsState()
 
         NSGraphicsContext.saveGraphicsState()
         bodyPath.addClip()
@@ -162,17 +288,84 @@ func batteryImage(_ b: BatteryInfo, lowPower: Bool) -> NSImage {
             NSColor.black.withAlphaComponent(0.45).setFill(); body.fill()     // empty part
             NSColor.black.setFill(); fillRect.fill()                          // charged part
             NSGraphicsContext.current?.compositingOperation = .destinationOut
-            drawText(.black)                                                  // number cut out of the battery
+            // number (and bolt) cut out of the battery, but only 85 %: like macOS, a hint of the
+            // white stays, so the digits look filled rather than see-through (measured on Retina)
+            drawText(NSColor.black.withAlphaComponent(0.85))
         } else {
             NSColor.labelColor.withAlphaComponent(0.3).setFill(); body.fill()
             fillColor!.setFill(); fillRect.fill()
             drawText(NSColor.black.withAlphaComponent(0.85))
         }
         NSGraphicsContext.restoreGraphicsState()
+
+        // remaining time, its digits centred on the battery
+        if !time.isEmpty {
+            let attrs: [NSAttributedString.Key: Any] = [.font: timeFont,
+                                                        .foregroundColor: template ? NSColor.black : NSColor.labelColor]
+            let baseline = bodyH / 2 - timeFont.capHeight / 2
+            (time as NSString).draw(at: NSPoint(x: bodyW + gap + nubW + timeGap, y: baseline + timeFont.descender), withAttributes: attrs)
+        }
         return true
     }
     img.isTemplate = template
     return img
+}
+
+// MARK: - Control Center style toggle
+
+/// A round icon button with a label, like the Low Power toggle in the macOS battery menu.
+final class ToggleRowView: NSView {
+    private let isOn: Bool
+    private let onClick: () -> Void
+    private let circle = NSView()
+    private var hovering = false { didSet { needsDisplay = true } }
+
+    init(title: String, symbol: String, isOn: Bool, onClick: @escaping () -> Void) {
+        self.isOn = isOn
+        self.onClick = onClick
+        super.init(frame: NSRect(x: 0, y: 0, width: 240, height: 40))
+        autoresizingMask = .width
+
+        let d: CGFloat = 28
+        circle.frame = NSRect(x: 14, y: (40 - d) / 2, width: d, height: d)
+        circle.wantsLayer = true
+        circle.layer?.cornerRadius = d / 2
+        addSubview(circle)
+
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(config) ?? NSImage())
+        icon.frame = circle.bounds
+        icon.contentTintColor = isOn ? .white : .labelColor
+        circle.addSubview(icon)
+
+        let label = NSTextField(labelWithString: title)
+        label.font = .menuFont(ofSize: 0)
+        label.sizeToFit()
+        label.frame.origin = NSPoint(x: circle.frame.maxX + 10, y: (40 - label.frame.height) / 2)
+        addSubview(label)
+
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(title)
+        setAccessibilityValue(isOn ? "on" : "off")
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let bg: NSColor = isOn ? .controlAccentColor
+            : NSColor.labelColor.withAlphaComponent(hovering ? 0.2 : 0.1)
+        circle.layer?.backgroundColor = bg.cgColor
+        if hovering {
+            NSColor.labelColor.withAlphaComponent(0.06).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 1), xRadius: 6, yRadius: 6).fill()
+        }
+    }
+    override func mouseEntered(with e: NSEvent) { hovering = true }
+    override func mouseExited(with e: NSEvent) { hovering = false }
+    override func mouseUp(with e: NSEvent) { onClick() }
+    override func accessibilityPerformPress() -> Bool { onClick(); return true }
 }
 
 // MARK: - App
@@ -187,8 +380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         item.autosaveName = "BatteryTimeCounter"   // remembers where you ⌘-drag it
         item.button?.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-        item.button?.imagePosition = .imageLeft
-        item.button?.imageHugsTitle = true
+        item.button?.imagePosition = .imageOnly
         menu.delegate = self
         item.menu = menu
 
@@ -200,6 +392,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }, ctx)?.takeRetainedValue() {
             runLoopSource = src
             CFRunLoopAddSource(CFRunLoopGetMain(), src, .defaultMode)
+        }
+        // re-centre the time when the menu bar moves between a 1x and a Retina display
+        for name in [NSApplication.didChangeScreenParametersNotification, NSWindow.didChangeBackingPropertiesNotification, NSWindow.didChangeScreenNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.refresh() }
         }
         NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
             self?.refresh()
@@ -232,28 +428,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func refresh() {
         let b = BatteryInfo.read()
-        item.button?.image = batteryImage(b, lowPower: isLowPowerOn)
         let title: String
         if b.onAC {
-            if b.isCharging, let m = b.minutesToFull { title = format(m) }
+            if b.isCharging, let m = minutesToChargeTarget(b, limit: chargeLimit()) { title = format(m) }
             else { title = "" }   // charged / not charging: just the battery
         } else if let m = b.minutesToEmpty {
             title = format(m)
         } else {
             title = "…"   // macOS is still estimating (right after unplugging)
         }
-        item.button?.title = title.isEmpty ? "" : " " + title
+        item.button?.image = batteryImage(b, lowPower: isLowPowerOn, time: title)
+        item.button?.title = ""
         item.button?.toolTip = statusLine(b)
     }
 
-    func statusLine(_ b: BatteryInfo) -> String {
+    /// Status lines for the menu, worded like the macOS battery menu.
+    func statusLines(_ b: BatteryInfo) -> [String] {
+        let limit = chargeLimit()
         if b.onAC {
-            if b.isCharging, let m = b.minutesToFull { return "\(b.percent)% — \(longFormat(m)) until full" }
-            if b.isCharging { return "\(b.percent)% — charging" }
-            return b.isCharged || b.percent >= 99 ? "\(b.percent)% — fully charged" : "\(b.percent)% — not charging"
+            if b.isCharging {
+                // past the limit and still charging = "Charge to Full Now" was used
+                let limit = limit.flatMap { b.percent < $0 ? $0 : nil }
+                let target = limit.map { "\($0) %" } ?? "full"
+                let first = limit.map { "Charging to \($0) % Limit" } ?? "Charging to Full"
+                if let m = minutesToChargeTarget(b, limit: limit) { return [first, "\(longFormat(m)) until \(target)"] }
+                return [first]
+            }
+            if let limit, b.percent >= limit - 1, b.percent < 99 { return ["Charge Limit Reached (\(limit) %)"] }
+            return [b.isCharged || b.percent >= 99 ? "Battery Is Charged" : "Not Charging"]
         }
-        if let m = b.minutesToEmpty { return "\(b.percent)% — \(longFormat(m)) remaining" }
-        return "\(b.percent)% — estimating…"
+        if let m = b.minutesToEmpty { return ["\(longFormat(m)) remaining"] }
+        return ["Estimating Time Remaining…"]
+    }
+
+    func statusLine(_ b: BatteryInfo) -> String {
+        "\(b.percent)% — " + statusLines(b).joined(separator: " · ")
     }
 
     // MARK: Menu (mirrors the macOS battery menu, plus a few extras)
@@ -275,18 +484,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)])
         title.isEnabled = false
         menu.addItem(title)
-        menu.addItem(header(statusLine(b)))
         menu.addItem(header("Power Source: " + (b.onAC ? "Power Adapter" : "Battery")))
-        var cond = "Condition: " + (b.health == "Good" || b.health == nil ? "Normal" : b.health!)
-        if let c = batteryCondition() { cond += " · \(c.maxCapacity)% capacity · \(c.cycles) cycles" }
-        menu.addItem(header(cond))
+        for line in statusLines(b) { menu.addItem(header(line)) }
+        if b.onAC, !b.isCharging, let limit = chargeLimit(), b.percent >= limit - 1, b.percent < 99, SmartCharge.isAvailable {
+            menu.addItem(action("Charge to Full Now", #selector(chargeToFull)))
+        }
+        if NSEvent.modifierFlags.contains(.option) {   // like macOS: hold ⌥ while clicking for the condition
+            var cond = "Condition: " + (b.health == "Good" || b.health == nil ? "Normal" : b.health!)
+            if let c = batteryCondition() { cond += " · \(c.maxCapacity) % capacity · \(c.cycles) cycles" }
+            menu.addItem(header(cond))
+        }
 
         menu.addItem(.separator())
-        menu.addItem(header("Energy Mode"))
-        let lp = NSMenuItem(title: "Low Power", action: #selector(toggleLowPower), keyEquivalent: "")
-        lp.target = self
-        lp.state = isLowPowerOn ? .on : .off
-        lp.image = NSImage(systemSymbolName: "battery.25percent", accessibilityDescription: nil)
+        menu.addItem(sectionHeader("Energy Mode"))
+        let lp = NSMenuItem()
+        lp.view = ToggleRowView(title: "Low Power", symbol: "battery.25percent", isOn: isLowPowerOn) { [weak self] in
+            menu.cancelTracking()
+            DispatchQueue.main.async { self?.toggleLowPower() }
+        }
         menu.addItem(lp)
 
         menu.addItem(.separator())
@@ -294,7 +509,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if apps.isEmpty {
             menu.addItem(header("No Apps Using Significant Energy"))
         } else {
-            menu.addItem(header("Using Significant Energy"))
+            menu.addItem(sectionHeader("Using Significant Energy"))
             for app in apps.prefix(6) {
                 let i = NSMenuItem(title: app.name, action: #selector(openApp(_:)), keyEquivalent: "")
                 i.target = self
@@ -308,11 +523,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
         menu.addItem(action("Battery Settings…", #selector(openBatterySettings)))
-        menu.addItem(action("Hide macOS Battery Icon…", #selector(hideSystemIcon)))
+
+        // Battery Time's own options, tucked away so the menu reads like the macOS one
+        menu.addItem(.separator())
+        let own = NSMenu()
+        own.addItem(action("Hide macOS Battery Icon…", #selector(hideSystemIcon)))
         let login = action("Open at Login", #selector(toggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(login)
-        menu.addItem(NSMenuItem(title: "Quit Battery Time", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q"))
+        own.addItem(login)
+        own.addItem(.separator())
+        own.addItem(NSMenuItem(title: "Quit Battery Time", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q"))
+        let ownItem = NSMenuItem(title: "Battery Time", action: nil, keyEquivalent: "")
+        ownItem.submenu = own
+        menu.addItem(ownItem)
+    }
+
+    private func sectionHeader(_ title: String) -> NSMenuItem {
+        if #available(macOS 14.0, *) { return NSMenuItem.sectionHeader(title: title) }
+        return header(title)
     }
 
     private func action(_ title: String, _ sel: Selector) -> NSMenuItem {
@@ -377,6 +605,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do { try p.run() } catch { return false }
         p.waitUntilExit()
         return p.terminationStatus == 0
+    }
+
+    @objc func chargeToFull() {
+        if let problem = SmartCharge.chargeToFullNow() {
+            let a = NSAlert()
+            a.messageText = "Couldn't start charging to full"
+            a.informativeText = problem + "\n\nYou can still do it from the macOS battery menu or Battery Settings."
+            NSApp.activate(ignoringOtherApps: true)
+            a.runModal()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.refresh() }
     }
 
     @objc func openBatterySettings() {

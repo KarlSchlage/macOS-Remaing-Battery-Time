@@ -1,20 +1,22 @@
 # Battery Time
 
-A menu bar app that replaces the macOS battery icon: a battery with the percentage inside, followed by the time left.
+A menu bar app that replaces the macOS battery icon: a battery drawn to match Apple's pixel for pixel (on both Retina and regular displays), followed by the time left.
 
 - On battery: `3:32` (3 h 32 min) or `34` (34 min)
-- Charging: green battery, time until full
-- Low Power mode: yellow battery · 10% or less: red battery
+- Charging: ⚡ inside the battery, and the time until it stops charging. With a charge limit (for example 80 %) that's the time to the limit.
+- Low Power mode: yellow battery (also while charging) · 10 % or less: red battery
 - `…` = macOS is still estimating (about a minute after unplugging)
 
 Click it to get the same menu as the macOS battery icon:
 
-- Status, power source and battery condition (capacity and cycle count)
+- Power source and charging status, for example *Charging to 80 % Limit*
+- **Charge to Full Now**, once the battery is held at your charge limit
 - **Energy Mode → Low Power** toggle (asks for your password once, then never again)
 - Apps using significant energy (click one to bring it to the front)
 - Battery Settings…
+- Hold **⌥ Option** while clicking to see the battery's condition (capacity and cycle count)
 
-It also has **Hide macOS Battery Icon…**, **Open at Login** and **Quit**.
+The **Battery Time** submenu has **Hide macOS Battery Icon…**, **Open at Login** and **Quit**.
 
 ## Install
 
