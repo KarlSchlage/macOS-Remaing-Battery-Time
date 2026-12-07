@@ -370,12 +370,154 @@ final class ToggleRowView: NSView {
 
 // MARK: - App
 
+// MARK: - Updater
+
+struct Release { let version: String; let notes: String; let dmgURL: URL; let pageURL: URL }
+
+/// Checks GitHub Releases for a newer Battery Time and installs it in place.
+enum Updater {
+    static let repo = "KarlSchlage/macOS-Remaing-Battery-Time"
+    static let assetName = "Battery-Time.dmg"
+    static let bundleID = "local.batterytime"
+
+    static var currentVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    }
+
+    /// true when `a` is a higher version than `b` ("2.10" > "2.9", "2.1.1" > "2.1")
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        let x = a.split(separator: ".").map { Int($0) ?? 0 }, y = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(x.count, y.count) {
+            let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
+            if p != q { return p > q }
+        }
+        return false
+    }
+
+    /// Fetches the latest release. Calls back on the main queue with a release (nil when up to date) or an error.
+    static func check(currentVersion: String = currentVersion, _ done: @escaping (Result<Release?, Error>) -> Void) {
+        var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("BatteryTime/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 20
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            let result: Result<Release?, Error>
+            if let err { result = .failure(err) }
+            else if let data, (resp as? HTTPURLResponse)?.statusCode == 200,
+                    let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                    let tag = json["tag_name"] as? String,
+                    let page = (json["html_url"] as? String).flatMap(URL.init(string:)) {
+                let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+                let assets = json["assets"] as? [[String: Any]] ?? []
+                let dmg = assets.first { $0["name"] as? String == assetName }?["browser_download_url"] as? String
+                if isNewer(version, than: currentVersion), let dmg, let url = URL(string: dmg) {
+                    result = .success(Release(version: version, notes: json["body"] as? String ?? "", dmgURL: url, pageURL: page))
+                } else {
+                    result = .success(nil)
+                }
+            } else {
+                result = .failure(NSError(domain: "Updater", code: 1, userInfo: [NSLocalizedDescriptionKey: "GitHub didn't return the latest release."]))
+            }
+            DispatchQueue.main.async { done(result) }
+        }.resume()
+    }
+
+    static func fail(_ message: String) -> NSError {
+        NSError(domain: "Updater", code: 2, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    @discardableResult
+    static func run(_ tool: String, _ args: [String]) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return -1 }
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+
+    /// Downloads the release DMG and replaces the app at `appPath` with the one inside it.
+    /// Runs the work in the background and calls back on the main queue (nil error = installed).
+    static func install(_ release: Release, over appPath: String = Bundle.main.bundlePath, _ done: @escaping (Error?) -> Void) {
+        URLSession.shared.downloadTask(with: release.dmgURL) { file, resp, err in
+            // report only after the disk image is ejected and temp files are gone
+            let error = replace(appPath, with: release, download: file, resp, err)
+            DispatchQueue.main.async { done(error) }
+        }.resume()
+    }
+
+    private static func replace(_ appPath: String, with release: Release, download file: URL?, _ resp: URLResponse?, _ err: Error?) -> Error? {
+        guard let file, err == nil, (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            return err ?? fail("The download didn't complete.")
+        }
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("BatteryTimeUpdate-\(UUID().uuidString)")
+        let dmg = work.appendingPathComponent(assetName), mount = work.appendingPathComponent("mnt")
+        defer { try? fm.removeItem(at: work) }
+        do {
+            try fm.createDirectory(at: mount, withIntermediateDirectories: true)
+            try fm.moveItem(at: file, to: dmg)
+        } catch { return error }
+
+        guard run("/usr/bin/hdiutil", ["attach", dmg.path, "-nobrowse", "-noautoopen", "-readonly", "-mountpoint", mount.path]) == 0 else {
+            return fail("The downloaded disk image couldn't be opened.")
+        }
+        defer { run("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
+
+        // Make sure it's really Battery Time, the expected version, and intact
+        let newApp = mount.appendingPathComponent("Battery Time.app")
+        let info = NSDictionary(contentsOf: newApp.appendingPathComponent("Contents/Info.plist"))
+        guard info?["CFBundleIdentifier"] as? String == bundleID,
+              info?["CFBundleShortVersionString"] as? String == release.version,
+              run("/usr/bin/codesign", ["--verify", "--deep", "--strict", newApp.path]) == 0 else {
+            return fail("The downloaded app didn't pass its checks, so nothing was changed.")
+        }
+
+        // Copy next to the current app, then swap it in
+        let target = URL(fileURLWithPath: appPath)
+        let staged = target.deletingLastPathComponent().appendingPathComponent(".Battery Time update.app")
+        try? fm.removeItem(at: staged)
+        if run("/usr/bin/ditto", [newApp.path, staged.path]) == 0 {
+            do {
+                _ = try fm.replaceItemAt(target, withItemAt: staged)
+                return nil
+            } catch {
+                try? fm.removeItem(at: staged)
+            }
+        }
+        // Folder not writable by this user (e.g. /Applications for a standard user): ask for an admin password
+        let q = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let shell = "/bin/rm -rf \(q(staged.path)) && /usr/bin/ditto \(q(newApp.path)) \(q(staged.path)) && "
+                  + "/bin/rm -rf \(q(target.path)) && /bin/mv \(q(staged.path)) \(q(target.path))"
+        let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        var adminErr: NSDictionary?
+        DispatchQueue.main.sync {
+            _ = NSAppleScript(source: "do shell script \"\(escaped)\" with administrator privileges")?.executeAndReturnError(&adminErr)
+        }
+        return adminErr == nil ? nil : fail("Battery Time couldn't replace itself in \(target.deletingLastPathComponent().path).")
+    }
+
+    /// Starts the (new) app at `appPath` once this process has quit.
+    static func relaunch(_ appPath: String = Bundle.main.bundlePath) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "while /bin/kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$0\"", appPath]
+        try? p.run()
+        NSApp.terminate(nil)
+    }
+}
+// MARK: - end Updater
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
     let energy = EnergySampler()
     var runLoopSource: CFRunLoopSource?
     var timers: [Timer] = []
+    var availableUpdate: Release?
+    var updating = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item.autosaveName = "BatteryTimeCounter"   // remembers where you ⌘-drag it
@@ -410,6 +552,103 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try? SMAppService.mainApp.register()   // start at login by default; can be turned off in the menu
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.welcome() }
         }
+
+        // Look for updates shortly after launch, then once a day
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self.autoCheckForUpdates() }
+        timers.append(Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.autoCheckForUpdates() })
+    }
+
+    // MARK: Updates
+
+    var checksAutomatically: Bool {
+        get { UserDefaults.standard.object(forKey: "autoUpdateCheck") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "autoUpdateCheck") }
+    }
+
+    func autoCheckForUpdates() {
+        guard checksAutomatically, !updating else { return }
+        let last = UserDefaults.standard.object(forKey: "lastUpdateCheck") as? Date ?? .distantPast
+        guard Date().timeIntervalSince(last) > 23 * 3600 else { return }
+        Updater.check { [weak self] result in
+            guard let self, case .success(let release) = result else { return }   // stay quiet when offline
+            UserDefaults.standard.set(Date(), forKey: "lastUpdateCheck")
+            self.availableUpdate = release
+            guard let release, UserDefaults.standard.string(forKey: "skippedVersion") != release.version else { return }
+            self.offerUpdate(release, canSkip: true)
+        }
+    }
+
+    @objc func checkForUpdatesNow() {
+        Updater.check { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                self.alert("Couldn't check for updates", error.localizedDescription)
+            case .success(nil):
+                UserDefaults.standard.set(Date(), forKey: "lastUpdateCheck")
+                self.availableUpdate = nil
+                self.alert("Battery Time is up to date", "You have the latest version, \(Updater.currentVersion).")
+            case .success(let release?):
+                UserDefaults.standard.set(Date(), forKey: "lastUpdateCheck")
+                self.availableUpdate = release
+                self.offerUpdate(release, canSkip: false)
+            }
+        }
+    }
+
+    @objc func installAvailableUpdate() {
+        if let release = availableUpdate { offerUpdate(release, canSkip: false) }
+    }
+
+    @objc func toggleAutoUpdateCheck() { checksAutomatically.toggle() }
+
+    func offerUpdate(_ release: Release, canSkip: Bool) {
+        guard !updating else { return }
+        let a = NSAlert()
+        a.messageText = "Battery Time \(release.version) is available"
+        a.informativeText = "You have \(Updater.currentVersion).\n\n" + Self.plainNotes(release.notes)
+        a.addButton(withTitle: "Install and Relaunch")
+        a.addButton(withTitle: "Later")
+        if canSkip { a.addButton(withTitle: "Skip This Version") }
+        NSApp.activate(ignoringOtherApps: true)
+        switch a.runModal() {
+        case .alertFirstButtonReturn: install(release)
+        case .alertThirdButtonReturn: UserDefaults.standard.set(release.version, forKey: "skippedVersion")
+        default: break
+        }
+    }
+
+    func install(_ release: Release) {
+        updating = true
+        Updater.install(release) { [weak self] error in
+            guard let self else { return }
+            self.updating = false
+            guard let error else { return Updater.relaunch() }
+            let a = NSAlert()
+            a.messageText = "Couldn't install the update"
+            a.informativeText = error.localizedDescription + "\n\nYou can download it yourself from GitHub instead."
+            a.addButton(withTitle: "Open Download Page"); a.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            if a.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(release.pageURL) }
+        }
+    }
+
+    /// Release notes as plain text: the "What's new" part, without Markdown.
+    static func plainNotes(_ md: String) -> String {
+        var lines = md.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        if let i = lines.firstIndex(where: { $0.hasPrefix("## What") }) { lines = Array(lines[(i + 1)...]) }
+        return lines.map { line -> String in
+            var l = line.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+            if l.hasPrefix("- ") { l = "• " + l.dropFirst(2) }
+            while l.hasPrefix("#") { l.removeFirst() }
+            return l.trimmingCharacters(in: .whitespaces)
+        }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func alert(_ title: String, _ text: String) {
+        let a = NSAlert(); a.messageText = title; a.informativeText = text
+        NSApp.activate(ignoringOtherApps: true)
+        a.runModal()
     }
 
     func welcome() {
@@ -526,11 +765,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Battery Time's own options, tucked away so the menu reads like the macOS one
         menu.addItem(.separator())
+        if updating {
+            menu.addItem(NSMenuItem(title: "Installing Update…", action: nil, keyEquivalent: ""))
+        } else if let release = availableUpdate {
+            menu.addItem(action("Update Battery Time to \(release.version)…", #selector(installAvailableUpdate)))
+        }
         let own = NSMenu()
         own.addItem(action("Hide macOS Battery Icon…", #selector(hideSystemIcon)))
         let login = action("Open at Login", #selector(toggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         own.addItem(login)
+        own.addItem(.separator())
+        own.addItem(action("Check for Updates…", #selector(checkForUpdatesNow)))
+        let auto = action("Check for Updates Automatically", #selector(toggleAutoUpdateCheck))
+        auto.state = checksAutomatically ? .on : .off
+        own.addItem(auto)
+        own.addItem(NSMenuItem(title: "Version \(Updater.currentVersion)", action: nil, keyEquivalent: ""))
         own.addItem(.separator())
         own.addItem(NSMenuItem(title: "Quit Battery Time", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q"))
         let ownItem = NSMenuItem(title: "Battery Time", action: nil, keyEquivalent: "")

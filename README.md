@@ -16,7 +16,13 @@ Click it to get the same menu as the macOS battery icon:
 - Battery Settings…
 - Hold **⌥ Option** while clicking to see the battery's condition (capacity and cycle count)
 
-The **Battery Time** submenu has **Hide macOS Battery Icon…**, **Open at Login** and **Quit**.
+The **Battery Time** submenu has **Hide macOS Battery Icon…**, **Open at Login**, **Check for Updates…** and **Quit**.
+
+## Updates
+
+From version 2.2, Battery Time checks GitHub once a day for a new release. When there is one, it asks whether to install it: pick **Install and Relaunch**, and it downloads the new version, checks it, replaces itself and restarts. You can also pick **Later** or **Skip This Version**. To check yourself, use **Battery Time → Check for Updates…**. To turn off the daily check, untick **Check for Updates Automatically** in the same menu.
+
+If you have 2.1.1 or older, download 2.2 once by hand. Updates are automatic after that.
 
 ## Install
 
