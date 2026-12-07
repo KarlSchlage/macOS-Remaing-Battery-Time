@@ -3,7 +3,8 @@
 set -e
 cd "$(dirname "$0")"
 APP="build/Battery Time.app"
-rm -rf build && mkdir -p "$APP/Contents/MacOS"
+rm -rf build && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp icon/AppIcon.icns "$APP/Contents/Resources/"
 
 swiftc -O BatteryTime.swift -o "$APP/Contents/MacOS/BatteryTime" \
   -framework Cocoa -framework IOKit -framework ServiceManagement
@@ -16,8 +17,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleIdentifier</key><string>local.batterytime</string>
   <key>CFBundleExecutable</key><string>BatteryTime</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.1</string>
-  <key>CFBundleVersion</key><string>3</string>
+  <key>CFBundleShortVersionString</key><string>2.1.1</string>
+  <key>CFBundleVersion</key><string>4</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
 </dict></plist>

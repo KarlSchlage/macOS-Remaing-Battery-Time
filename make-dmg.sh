@@ -20,6 +20,13 @@ To open it anyway:
 You only need to do this once.
 EOF
 
-rm -f dist/Battery-Time.dmg
-hdiutil create -volname "Battery Time" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov dist/Battery-Time.dmg >/dev/null 2>&1
+# Disk icon: .VolumeIcon.icns plus the custom-icon flag on the volume
+cp icon/AppIcon.icns "$STAGE/.VolumeIcon.icns"
+rm -f dist/Battery-Time.dmg build/rw.dmg
+hdiutil create -volname "Battery Time" -srcfolder "$STAGE" -fs HFS+ -format UDRW -ov build/rw.dmg >/dev/null 2>&1
+MNT=$(hdiutil attach build/rw.dmg -nobrowse -noautoopen 2>/dev/null | awk -F'\t' '/Apple_HFS/ {print $NF}')
+SetFile -a C "$MNT"
+hdiutil detach "$MNT" >/dev/null 2>&1
+hdiutil convert build/rw.dmg -format UDZO -o dist/Battery-Time.dmg >/dev/null 2>&1
+rm -f build/rw.dmg
 echo "Created dist/Battery-Time.dmg"
