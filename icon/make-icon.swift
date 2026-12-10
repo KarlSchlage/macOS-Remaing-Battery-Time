@@ -10,39 +10,34 @@ func render(_ px: Int) -> NSBitmapImageRep {
     let s = CGFloat(px) / 1024
     let t = NSAffineTransform(); t.scale(by: s); t.concat()
 
-    // macOS icon grid: 824 pt rounded square centred on a 1024 canvas, with a soft drop shadow
+    // macOS icon grid: 824 pt rounded square centred on a 1024 canvas. No baked-in shadow or
+    // highlights: the system adds its own (HIG, App icons › Visual effects).
     let tile = NSRect(x: 100, y: 100, width: 824, height: 824)
-    let tilePath = NSBezierPath(roundedRect: tile, xRadius: 185, yRadius: 185)
-    NSGraphicsContext.saveGraphicsState()
-    let shadow = NSShadow()
-    shadow.shadowColor = NSColor.black.withAlphaComponent(0.3)
-    shadow.shadowOffset = NSSize(width: 0, height: -10 * s)
-    shadow.shadowBlurRadius = 20 * s
-    shadow.set()
-    NSColor.black.setFill(); tilePath.fill()
-    NSGraphicsContext.restoreGraphicsState()
-    NSGradient(starting: NSColor(calibratedRed: 0.16, green: 0.17, blue: 0.20, alpha: 1),
-               ending: NSColor(calibratedRed: 0.05, green: 0.05, blue: 0.07, alpha: 1))!
-        .draw(in: tilePath, angle: -90)
+    NSGradient(starting: NSColor(srgbRed: 0.33, green: 0.86, blue: 0.45, alpha: 1),
+               ending: NSColor(srgbRed: 0.10, green: 0.62, blue: 0.28, alpha: 1))!
+        .draw(in: NSBezierPath(roundedRect: tile, xRadius: 185, yRadius: 185), angle: -90)
 
-    // Battery outline, nub and green charge level
-    let body = NSRect(x: 214, y: 470, width: 540, height: 270)
-    let outline = NSBezierPath(roundedRect: body, xRadius: 78, yRadius: 78)
-    outline.lineWidth = 30
-    NSColor.white.withAlphaComponent(0.9).setStroke(); outline.stroke()
-    NSColor.white.withAlphaComponent(0.9).setFill()
-    NSBezierPath(roundedRect: NSRect(x: 774, y: 555, width: 36, height: 100), xRadius: 18, yRadius: 18).fill()
-    let inner = body.insetBy(dx: 38, dy: 38)
-    let level = NSRect(x: inner.minX, y: inner.minY, width: inner.width * 0.72, height: inner.height)
-    NSGradient(starting: NSColor(calibratedRed: 0.40, green: 0.90, blue: 0.45, alpha: 1),
-               ending: NSColor(calibratedRed: 0.18, green: 0.74, blue: 0.32, alpha: 1))!
-        .draw(in: NSBezierPath(roundedRect: level, xRadius: 42, yRadius: 42), angle: -90)
+    // Battery: translucent body and nub, solid charge level (filled, overlapping shapes, no text)
+    let body = NSRect(x: 180, y: 475, width: 560, height: 280)
+    NSColor.white.withAlphaComponent(0.38).setFill()
+    NSBezierPath(roundedRect: body, xRadius: 92, yRadius: 92).fill()
+    NSBezierPath(roundedRect: NSRect(x: 752, y: 560, width: 44, height: 110), xRadius: 22, yRadius: 22).fill()
+    NSColor.white.setFill()
+    let inner = body.insetBy(dx: 36, dy: 36)
+    NSBezierPath(roundedRect: NSRect(x: inner.minX, y: inner.minY, width: inner.width * 0.6, height: inner.height),
+                 xRadius: 56, yRadius: 56).fill()
 
-    // Remaining time
-    let font = NSFont.monospacedDigitSystemFont(ofSize: 215, weight: .semibold)
-    let text = NSAttributedString(string: "1:54", attributes: [.font: font, .foregroundColor: NSColor.white, .kern: -4])
-    let w = text.size().width
-    text.draw(at: NSPoint(x: 512 - w / 2, y: 190))
+    // Clock face overlapping the battery: time left
+    let c = NSPoint(x: 680, y: 425), r: CGFloat = 165
+    NSColor.white.setFill()
+    NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r)).fill()
+    let hands = NSBezierPath()
+    hands.move(to: NSPoint(x: c.x, y: c.y + 100))
+    hands.line(to: c)
+    hands.line(to: NSPoint(x: c.x + 66, y: c.y - 38))
+    hands.lineWidth = 34; hands.lineCapStyle = .round; hands.lineJoinStyle = .round
+    NSColor(srgbRed: 0.10, green: 0.62, blue: 0.28, alpha: 1).setStroke()
+    hands.stroke()
 
     NSGraphicsContext.restoreGraphicsState()
     return rep

@@ -2,6 +2,7 @@ import Cocoa
 import IOKit
 import IOKit.ps
 import ServiceManagement
+import SwiftUI
 
 // MARK: - Battery data
 
@@ -31,6 +32,13 @@ struct BatteryInfo {
             if let t = d[kIOPSTimeToFullChargeKey] as? Int, t > 0 { info.minutesToFull = t }
             info.health = d[kIOPSBatteryHealthKey] as? String
         }
+        // On battery, use our own awake-time estimate instead of macOS's
+        if info.onAC {
+            DrainTracker.shared.reset()
+        } else if let charge = batteryCharge() {
+            DrainTracker.shared.sample(drawing: charge.drawing)
+            if let m = DrainTracker.shared.minutesLeft(mAh: charge.mAh) { info.minutesToEmpty = m }
+        }
         return info
     }
 }
@@ -52,6 +60,76 @@ func batteryCondition() -> (cycles: Int, maxCapacity: Int)? {
 
 /// The charge limit set in Battery settings (e.g. 80), read from powerd's charging policy.
 /// Undocumented by Apple, so any surprise just means "no limit shown".
+/// Charge left in mAh and the current being drawn right now (mA, positive while draining), straight from the battery.
+func batteryCharge() -> (mAh: Int, drawing: Int?)? {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+    guard service != 0 else { return nil }
+    defer { IOObjectRelease(service) }
+    func prop(_ key: String) -> Any? {
+        IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+    }
+    let data = prop("BatteryData") as? [String: Any] ?? [:]   // newer Macs nest the details here
+    func int(_ key: String) -> Int? { (prop(key) as? NSNumber)?.intValue ?? (data[key] as? NSNumber)?.intValue }
+    guard let mAh = int("AppleRawCurrentCapacity") ?? int("RemainingCapacity"), mAh > 0 else { return nil }
+    let amps = int("InstantAmperage") ?? int("Amperage")   // negative while discharging
+    return (mAh, amps.flatMap { $0 < 0 ? -$0 : nil })
+}
+
+/// Works out time left from how fast the battery actually drains while the Mac is awake.
+/// macOS averages over everything since you unplugged, sleep included, so after a night asleep
+/// on battery it can say 20 hours when 2 are left.
+final class DrainTracker {
+    static let shared = DrainTracker()
+    private var lastSample: Date?
+    private(set) var drainRate: Double?            // mA, averaged over recent awake time
+    private let smoothing: TimeInterval = 15 * 60  // recent use counts most; ~15 min memory
+
+    init() {
+        // pick up the average from just before a relaunch (an update, a crash), if it's recent
+        let d = UserDefaults.standard
+        if let saved = d.object(forKey: "drainRateTime") as? Date, Date().timeIntervalSince(saved) < 10 * 60 {
+            drainRate = d.object(forKey: "drainRate") as? Double
+        }
+    }
+
+    private func save() {
+        UserDefaults.standard.set(drainRate, forKey: "drainRate")
+        UserDefaults.standard.set(Date(), forKey: "drainRateTime")
+    }
+
+    /// Forget everything (plugged in): the next unplug starts fresh.
+    func reset() {
+        lastSample = nil
+        if drainRate != nil { drainRate = nil; UserDefaults.standard.removeObject(forKey: "drainRateTime") }
+    }
+
+    /// The Mac slept or woke: don't let the gap count, but keep the average learned so far.
+    func pause() { lastSample = nil }
+
+    /// `drawing` is the current the battery measures right now (mA, positive while draining).
+    func sample(drawing: Int?) {
+        guard let drawing, drawing > 0 else { return }
+        let now = Date()
+        guard let prev = lastSample else {
+            lastSample = now
+            if drainRate == nil { drainRate = Double(drawing) }
+            return
+        }
+        let dt = now.timeIntervalSince(prev)
+        if dt < 20 { return }                 // too soon for a new sample
+        lastSample = now
+        guard dt < 180 else { return }        // a gap (sleep): don't count it
+        let weight = 1 - exp(-dt / smoothing) // time-weighted moving average
+        drainRate = drainRate.map { $0 + weight * (Double(drawing) - $0) } ?? Double(drawing)
+        save()
+    }
+
+    func minutesLeft(mAh: Int) -> Int? {
+        guard let r = drainRate, r > 20 else { return nil }
+        return Int((Double(mAh) / r * 60).rounded())
+    }
+}
+
 func chargeLimit() -> Int? {
     guard let prefs = NSDictionary(contentsOfFile: "/Library/Preferences/com.apple.powerd.charging.plist"),
           let data = prefs["policies"] as? Data,
@@ -282,6 +360,8 @@ func batteryImage(_ b: BatteryInfo, lowPower: Bool, time: String = "") -> NSImag
                      xRadius: nubW, yRadius: nubW).fill()
         NSGraphicsContext.restoreGraphicsState()
 
+        // with Increase Contrast on, cut the digits out completely for the strongest edge
+        let knockout: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 1 : 0.85
         NSGraphicsContext.saveGraphicsState()
         bodyPath.addClip()
         if template {
@@ -290,11 +370,11 @@ func batteryImage(_ b: BatteryInfo, lowPower: Bool, time: String = "") -> NSImag
             NSGraphicsContext.current?.compositingOperation = .destinationOut
             // number (and bolt) cut out of the battery, but only 85 %: like macOS, a hint of the
             // white stays, so the digits look filled rather than see-through (measured on Retina)
-            drawText(NSColor.black.withAlphaComponent(0.85))
+            drawText(NSColor.black.withAlphaComponent(knockout))
         } else {
             NSColor.labelColor.withAlphaComponent(0.3).setFill(); body.fill()
             fillColor!.setFill(); fillRect.fill()
-            drawText(NSColor.black.withAlphaComponent(0.85))
+            drawText(NSColor.black.withAlphaComponent(knockout))
         }
         NSGraphicsContext.restoreGraphicsState()
 
@@ -319,6 +399,7 @@ final class ToggleRowView: NSView {
     private let onClick: () -> Void
     private let circle = NSView()
     private var hovering = false { didSet { needsDisplay = true } }
+    private var pressed = false { didSet { needsDisplay = true } }
 
     init(title: String, symbol: String, isOn: Bool, onClick: @escaping () -> Void) {
         self.isOn = isOn
@@ -347,24 +428,38 @@ final class ToggleRowView: NSView {
 
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                        owner: self, userInfo: nil))
-        setAccessibilityRole(.button)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.checkBox)
+        setAccessibilitySubrole(.switch)
         setAccessibilityLabel(title)
-        setAccessibilityValue(isOn ? "on" : "off")
+        setAccessibilityValue(isOn ? 1 : 0)
     }
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
-        let bg: NSColor = isOn ? .controlAccentColor
-            : NSColor.labelColor.withAlphaComponent(hovering ? 0.2 : 0.1)
+        // Increase Contrast: stronger fills so the off state and hover don't fade into the menu
+        let strong = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        var bg: NSColor = isOn ? .controlAccentColor
+            : NSColor.labelColor.withAlphaComponent(strong ? (hovering ? 0.35 : 0.25) : (hovering ? 0.2 : 0.1))
+        if pressed { bg = bg.blended(withFraction: 0.25, of: .black) ?? bg }   // feedback the moment it's pressed
         circle.layer?.backgroundColor = bg.cgColor
-        if hovering {
+        circle.layer?.borderWidth = strong && !isOn ? 1 : 0
+        circle.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.5).cgColor
+        if hovering || enclosingMenuItem?.isHighlighted == true {
             NSColor.labelColor.withAlphaComponent(0.06).setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 1), xRadius: 6, yRadius: 6).fill()
         }
     }
     override func mouseEntered(with e: NSEvent) { hovering = true }
-    override func mouseExited(with e: NSEvent) { hovering = false }
-    override func mouseUp(with e: NSEvent) { onClick() }
+    override func mouseExited(with e: NSEvent) { hovering = false; pressed = false }
+    // Press shows at once; the toggle commits on release, and dragging off the row cancels it
+    override func mouseDown(with e: NSEvent) { pressed = true }
+    override func mouseDragged(with e: NSEvent) { pressed = bounds.contains(convert(e.locationInWindow, from: nil)) }
+    override func mouseUp(with e: NSEvent) {
+        let inside = bounds.contains(convert(e.locationInWindow, from: nil))
+        pressed = false
+        if inside { onClick() }
+    }
     override func accessibilityPerformPress() -> Bool { onClick(); return true }
 }
 
@@ -510,14 +605,150 @@ enum Updater {
 }
 // MARK: - end Updater
 
+// MARK: - Settings window and first-run tip
+
+/// What the Settings window and the welcome tip show; the app delegate keeps it current.
+final class AppState: ObservableObject {
+    enum UpdatePhase: Equatable { case idle, checking, upToDate, failed(String), installing }
+
+    @Published var openAtLogin = false
+    @Published var passwordFreeLowPower = false
+    @Published var availableUpdate: Release?
+    @Published var updatePhase = UpdatePhase.idle
+    @Published var lastCheck = UserDefaults.standard.object(forKey: "lastUpdateCheck") as? Date
+    @Published var checksAutomatically = UserDefaults.standard.object(forKey: "autoUpdateCheck") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(checksAutomatically, forKey: "autoUpdateCheck") }
+    }
+
+    func reload() {
+        openAtLogin = SMAppService.mainApp.status == .enabled
+        // /etc/sudoers.d isn't readable without admin rights, so ask sudo whether the rule is in place
+        passwordFreeLowPower = Updater.run("/usr/bin/sudo", ["-n", "-l", "/usr/bin/pmset", "-a", "lowpowermode", "1"]) == 0
+    }
+
+    func checked(_ release: Release?) {
+        lastCheck = Date()
+        UserDefaults.standard.set(lastCheck, forKey: "lastUpdateCheck")
+        availableUpdate = release
+        updatePhase = release == nil ? .upToDate : .idle
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var state: AppState
+    let app: AppDelegate
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Open at Login", isOn: Binding(get: { state.openAtLogin }, set: { app.setOpenAtLogin($0) }))
+                LabeledContent {
+                    Button("Open Control Center Settings…") { app.openControlCenterSettings() }
+                } label: {
+                    Text("macOS Battery Icon")
+                    Text("Turn off Battery in Control Center to make Battery Time your only battery icon.")
+                }
+            }
+
+            Section("Low Power") {
+                LabeledContent {
+                    if state.passwordFreeLowPower {
+                        Button("Remove Permission…") { app.removePasswordFreeRule() }
+                    } else {
+                        Text("Off").foregroundStyle(.secondary)
+                    }
+                } label: {
+                    Text("Switch Without Password")
+                    Text(state.passwordFreeLowPower
+                         ? "Battery Time can turn Low Power on and off without asking for your password."
+                         : "Battery Time asks for your password each time you switch Low Power.")
+                }
+            }
+
+            Section("Updates") {
+                Toggle("Check for Updates Automatically", isOn: $state.checksAutomatically)
+                LabeledContent {
+                    updateControl
+                } label: {
+                    Text("Battery Time \(Updater.currentVersion)")
+                    if let status = updateStatus { Text(status) }
+                    if let release = state.availableUpdate, state.updatePhase != .installing {
+                        Link("What's New in \(release.version)", destination: release.pageURL)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 500)
+        .fixedSize()
+    }
+
+    @ViewBuilder private var updateControl: some View {
+        switch state.updatePhase {
+        case .checking:
+            ProgressView().controlSize(.small)
+        case .installing:
+            ProgressView().controlSize(.small)
+        default:
+            if let release = state.availableUpdate {
+                Button("Install and Relaunch") { app.install(release) }
+            } else {
+                Button("Check Now") { app.checkForUpdatesNow() }
+            }
+        }
+    }
+
+    private var updateStatus: String? {
+        switch state.updatePhase {
+        case .checking: return "Checking for updates…"
+        case .installing: return "Installing the update…"
+        case .failed(let message): return message
+        case .upToDate: return "Battery Time is up to date."
+        case .idle:
+            if let release = state.availableUpdate { return "Version \(release.version) is available." }
+            guard let last = state.lastCheck else { return nil }
+            return "Last checked " + last.formatted(.relative(presentation: .named)) + "."
+        }
+    }
+}
+
+/// First-launch tip, shown in a popover that points at the menu bar icon.
+struct WelcomeView: View {
+    @ObservedObject var state: AppState
+    let app: AppDelegate
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Battery Time is in your menu bar").font(.headline)
+            Text("Click it to see how long your battery will last, switch Low Power and find apps using significant energy.")
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle("Open at Login", isOn: Binding(get: { state.openAtLogin }, set: { app.setOpenAtLogin($0) }))
+            Text("To make it your only battery icon, turn off the macOS one in Control Center settings.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Not Now", action: close)
+                    .keyboardShortcut(.cancelAction)
+                Button("Hide macOS Battery Icon…") { app.openControlCenterSettings(); close() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .frame(width: 340)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
     let energy = EnergySampler()
     var runLoopSource: CFRunLoopSource?
     var timers: [Timer] = []
-    var availableUpdate: Release?
-    var updating = false
+    let state = AppState()
+    var settingsWindow: NSWindow?
+    var welcomePopover: NSPopover?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item.autosaveName = "BatteryTimeCounter"   // remembers where you ⌘-drag it
@@ -539,6 +770,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for name in [NSApplication.didChangeScreenParametersNotification, NSWindow.didChangeBackingPropertiesNotification, NSWindow.didChangeScreenNotification] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.refresh() }
         }
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                DrainTracker.shared.pause()
+                self?.refresh()
+            }
+        }
         NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
             self?.refresh()
         }
@@ -547,10 +784,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         energy.sample()
         refresh()
 
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+                                                          object: nil, queue: .main) { [weak self] _ in self?.refresh() }
+        installKeyboardShortcuts()
+
         if !UserDefaults.standard.bool(forKey: "welcomed") {
             UserDefaults.standard.set(true, forKey: "welcomed")
-            try? SMAppService.mainApp.register()   // start at login by default; can be turned off in the menu
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.welcome() }
+            try? SMAppService.mainApp.register()   // on by default, shown (and easy to undo) in the welcome tip
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.showWelcome() }
         }
 
         // Look for updates shortly after launch, then once a day
@@ -558,75 +799,117 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timers.append(Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.autoCheckForUpdates() })
     }
 
-    // MARK: Updates
-
-    var checksAutomatically: Bool {
-        get { UserDefaults.standard.object(forKey: "autoUpdateCheck") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "autoUpdateCheck") }
+    /// Opening the app again (Finder, Spotlight, Launchpad) shows Settings, so everything stays
+    /// reachable even if the menu bar hides the icon.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showSettings()
+        return true
     }
 
+    /// ⌘, ⌘W and ⌘Q for the Settings window (an agent app has no visible menu bar of its own)
+    func installKeyboardShortcuts() {
+        let appMenu = NSMenu()
+        let settings = action("Settings…", #selector(showSettings))
+        settings.keyEquivalent = ","
+        appMenu.addItem(settings)
+        appMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(withTitle: "Quit Battery Time", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q")
+        let appItem = NSMenuItem()
+        appItem.submenu = appMenu
+        let main = NSMenu()
+        main.addItem(appItem)
+        NSApp.mainMenu = main
+    }
+
+    // MARK: Settings and first-run tip
+
+    @objc func showSettings() {
+        welcomePopover?.close()
+        state.reload()
+        if settingsWindow == nil {
+            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(state: state, app: self)))
+            w.styleMask = [.titled, .closable]          // minimize and zoom stay dimmed, as for system settings windows
+            w.title = "Battery Time Settings"
+            w.isReleasedWhenClosed = false
+            w.center()
+            settingsWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// A tip that points at the icon on first launch, instead of an alert at startup.
+    func showWelcome() {
+        guard let button = item.button, button.window != nil else { return }
+        let p = NSPopover()
+        p.behavior = .transient
+        p.contentViewController = NSHostingController(rootView: WelcomeView(state: state, app: self) { [weak p] in p?.close() })
+        state.reload()
+        NSApp.activate(ignoringOtherApps: true)
+        p.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        welcomePopover = p
+    }
+
+    func setOpenAtLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            alert("Couldn't Change Open at Login", error.localizedDescription)
+        }
+        state.reload()
+    }
+
+    func removePasswordFreeRule() {
+        runAsAdmin("/bin/rm -f \(Self.sudoersFile)")
+        state.reload()
+    }
+
+    // MARK: Updates
+
     func autoCheckForUpdates() {
-        guard checksAutomatically, !updating else { return }
-        let last = UserDefaults.standard.object(forKey: "lastUpdateCheck") as? Date ?? .distantPast
+        guard state.checksAutomatically, state.updatePhase != .installing else { return }
+        let last = state.lastCheck ?? .distantPast
         guard Date().timeIntervalSince(last) > 23 * 3600 else { return }
+        // Quiet on purpose: a found update shows up in the menu (with a badge) and in Settings, never as an alert
         Updater.check { [weak self] result in
-            guard let self, case .success(let release) = result else { return }   // stay quiet when offline
-            UserDefaults.standard.set(Date(), forKey: "lastUpdateCheck")
-            self.availableUpdate = release
-            guard let release, UserDefaults.standard.string(forKey: "skippedVersion") != release.version else { return }
-            self.offerUpdate(release, canSkip: true)
+            guard let self, case .success(let release) = result else { return }
+            self.state.checked(release)
         }
     }
 
     @objc func checkForUpdatesNow() {
+        state.updatePhase = .checking
         Updater.check { [weak self] result in
             guard let self else { return }
             switch result {
-            case .failure(let error):
-                self.alert("Couldn't check for updates", error.localizedDescription)
-            case .success(nil):
-                UserDefaults.standard.set(Date(), forKey: "lastUpdateCheck")
-                self.availableUpdate = nil
-                self.alert("Battery Time is up to date", "You have the latest version, \(Updater.currentVersion).")
-            case .success(let release?):
-                UserDefaults.standard.set(Date(), forKey: "lastUpdateCheck")
-                self.availableUpdate = release
-                self.offerUpdate(release, canSkip: false)
+            case .failure(let error): self.state.updatePhase = .failed(error.localizedDescription)
+            case .success(let release): self.state.checked(release)
             }
         }
     }
 
+    /// From the menu: confirm with the release notes first
     @objc func installAvailableUpdate() {
-        if let release = availableUpdate { offerUpdate(release, canSkip: false) }
-    }
-
-    @objc func toggleAutoUpdateCheck() { checksAutomatically.toggle() }
-
-    func offerUpdate(_ release: Release, canSkip: Bool) {
-        guard !updating else { return }
+        guard let release = state.availableUpdate, state.updatePhase != .installing else { return }
         let a = NSAlert()
-        a.messageText = "Battery Time \(release.version) is available"
-        a.informativeText = "You have \(Updater.currentVersion).\n\n" + Self.plainNotes(release.notes)
+        a.messageText = "Install Battery Time \(release.version)?"
+        let notes = Self.plainNotes(release.notes)
+        a.informativeText = notes.isEmpty ? "You have \(Updater.currentVersion)." : notes
         a.addButton(withTitle: "Install and Relaunch")
-        a.addButton(withTitle: "Later")
-        if canSkip { a.addButton(withTitle: "Skip This Version") }
+        a.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
-        switch a.runModal() {
-        case .alertFirstButtonReturn: install(release)
-        case .alertThirdButtonReturn: UserDefaults.standard.set(release.version, forKey: "skippedVersion")
-        default: break
-        }
+        if a.runModal() == .alertFirstButtonReturn { install(release) }
     }
 
     func install(_ release: Release) {
-        updating = true
+        state.updatePhase = .installing
         Updater.install(release) { [weak self] error in
             guard let self else { return }
-            self.updating = false
             guard let error else { return Updater.relaunch() }
+            self.state.updatePhase = .failed(error.localizedDescription)
             let a = NSAlert()
-            a.messageText = "Couldn't install the update"
-            a.informativeText = error.localizedDescription + "\n\nYou can download it yourself from GitHub instead."
+            a.messageText = "Couldn't Install Battery Time \(release.version)"
+            a.informativeText = error.localizedDescription
             a.addButton(withTitle: "Open Download Page"); a.addButton(withTitle: "Cancel")
             NSApp.activate(ignoringOtherApps: true)
             if a.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(release.pageURL) }
@@ -649,16 +932,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let a = NSAlert(); a.messageText = title; a.informativeText = text
         NSApp.activate(ignoringOtherApps: true)
         a.runModal()
-    }
-
-    func welcome() {
-        let a = NSAlert()
-        a.messageText = "Battery Time is in your menu bar"
-        a.informativeText = "It shows your battery level and the time left, and starts automatically when you log in.\n\nTo make it your only battery icon, turn off the macOS one: find Battery in the settings that open and switch off “Show in Menu Bar”.\n\nTip: hold ⌘ and drag the icon to move it."
-        a.addButton(withTitle: "Hide macOS Battery Icon")
-        a.addButton(withTitle: "Later")
-        NSApp.activate(ignoringOtherApps: true)
-        if a.runModal() == .alertFirstButtonReturn { openControlCenterSettings() }
     }
 
     func openControlCenterSettings() {
@@ -741,6 +1014,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.cancelTracking()
             DispatchQueue.main.async { self?.toggleLowPower() }
         }
+        lp.title = "Low Power"
+        lp.target = self
+        lp.action = #selector(toggleLowPower)
         menu.addItem(lp)
 
         menu.addItem(.separator())
@@ -763,29 +1039,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(action("Battery Settings…", #selector(openBatterySettings)))
 
-        // Battery Time's own options, tucked away so the menu reads like the macOS one
+        // Battery Time's own items: one short group under the macOS-style menu
         menu.addItem(.separator())
-        if updating {
-            menu.addItem(NSMenuItem(title: "Installing Update…", action: nil, keyEquivalent: ""))
-        } else if let release = availableUpdate {
-            menu.addItem(action("Update Battery Time to \(release.version)…", #selector(installAvailableUpdate)))
+        if state.updatePhase == .installing {
+            let i = NSMenuItem(title: "Installing Update…", action: nil, keyEquivalent: "")
+            i.isEnabled = false
+            menu.addItem(i)
+        } else if let release = state.availableUpdate {
+            let i = action("Install Battery Time \(release.version)…", #selector(installAvailableUpdate))
+            if #available(macOS 14.0, *) { i.badge = .updates(count: 1) }
+            menu.addItem(i)
         }
-        let own = NSMenu()
-        own.addItem(action("Hide macOS Battery Icon…", #selector(hideSystemIcon)))
-        let login = action("Open at Login", #selector(toggleLogin))
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        own.addItem(login)
-        own.addItem(.separator())
-        own.addItem(action("Check for Updates…", #selector(checkForUpdatesNow)))
-        let auto = action("Check for Updates Automatically", #selector(toggleAutoUpdateCheck))
-        auto.state = checksAutomatically ? .on : .off
-        own.addItem(auto)
-        own.addItem(NSMenuItem(title: "Version \(Updater.currentVersion)", action: nil, keyEquivalent: ""))
-        own.addItem(.separator())
-        own.addItem(NSMenuItem(title: "Quit Battery Time", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q"))
-        let ownItem = NSMenuItem(title: "Battery Time", action: nil, keyEquivalent: "")
-        ownItem.submenu = own
-        menu.addItem(ownItem)
+        let settings = action("Battery Time Settings…", #selector(showSettings))
+        settings.keyEquivalent = ","
+        menu.addItem(settings)
+        menu.addItem(NSMenuItem(title: "Quit Battery Time", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q"))
     }
 
     private func sectionHeader(_ title: String) -> NSMenuItem {
@@ -822,8 +1090,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func askToSkipPasswordInFuture() -> Bool {
         let a = NSAlert()
-        a.messageText = "Switch Low Power without a password?"
-        a.informativeText = "Changing the energy mode needs your Mac password. Battery Time can ask for it just this once and remember permission for this one setting, so you won't be asked again.\n\nIt only allows turning Low Power on and off, nothing else."
+        a.messageText = "Switch Low Power without your password?"
+        a.informativeText = "Battery Time asks for your password once, then remembers permission to turn Low Power on and off. It can't change anything else. You can remove the permission in Battery Time Settings."
         a.addButton(withTitle: "Don't Ask Again")
         a.addButton(withTitle: "Just This Time")
         NSApp.activate(ignoringOtherApps: true)
@@ -860,7 +1128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func chargeToFull() {
         if let problem = SmartCharge.chargeToFullNow() {
             let a = NSAlert()
-            a.messageText = "Couldn't start charging to full"
+            a.messageText = "Couldn't Start Charging to Full"
             a.informativeText = problem + "\n\nYou can still do it from the macOS battery menu or Battery Settings."
             NSApp.activate(ignoringOtherApps: true)
             a.runModal()
@@ -870,24 +1138,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openBatterySettings() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension")!)
-    }
-
-    @objc func hideSystemIcon() {
-        let a = NSAlert()
-        a.messageText = "Hide the macOS battery icon"
-        a.informativeText = "In the window that opens, find Battery and turn off “Show in Menu Bar”. Battery Time then becomes your only battery icon."
-        a.addButton(withTitle: "Open Settings"); a.addButton(withTitle: "Cancel")
-        NSApp.activate(ignoringOtherApps: true)
-        if a.runModal() == .alertFirstButtonReturn { openControlCenterSettings() }
-    }
-
-    @objc func toggleLogin() {
-        do {
-            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
-            else { try SMAppService.mainApp.register() }
-        } catch {
-            let a = NSAlert(); a.messageText = "Couldn't change login item"; a.informativeText = error.localizedDescription; a.runModal()
-        }
     }
 }
 
