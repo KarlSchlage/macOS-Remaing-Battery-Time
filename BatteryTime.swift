@@ -1032,6 +1032,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let icon = NSWorkspace.shared.icon(forFile: app.path)
                 icon.size = NSSize(width: 16, height: 16)
                 i.image = icon
+                // macOS 27 hides menu item images unless asked; the app icon is how you spot the app
+                if #available(macOS 27.0, *) { i.preferredImageVisibility = .visible }
                 menu.addItem(i)
             }
         }
